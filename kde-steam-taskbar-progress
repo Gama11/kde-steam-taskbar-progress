@@ -1,0 +1,183 @@
+#!/usr/bin/python3
+"""Show Steam download progress on Steam's icon in the KDE Plasma task manager.
+
+Compares the size of steamapps/downloading/<appid> with the expected size in the
+game's manifest (Steam rarely updates the manifest's own progress counters), and
+broadcasts the result with the com.canonical.Unity.LauncherEntry D-Bus signal,
+which Plasma supports.
+Requires: python-gobject
+"""
+import argparse
+import os
+import re
+import time
+from pathlib import Path
+
+HOME = Path.home()
+# (Steam directory, desktop file)
+INSTALLS = [
+    (HOME / ".local/share/Steam", "steam.desktop"),
+    (HOME / ".steam/steam", "steam.desktop"),
+    (HOME / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+     "com.valvesoftware.Steam.desktop"),
+]
+
+
+def read(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def field(text, key):
+    match = re.search(rf'"{key}"\s+"([^"]*)"', text, re.IGNORECASE)
+    return match[1] if match else ""
+
+
+def number(text, key):
+    value = field(text, key)
+    return int(value) if value.isdecimal() else 0
+
+
+def libraries(steam):
+    """All library folders, including ones on other drives."""
+    text = read(steam / "steamapps/libraryfolders.vdf")
+    paths = re.findall(r'"path"\s+"([^"]*)"', text)
+    return {p.resolve() for p in [steam, *map(Path, paths)]}
+
+
+class UpdateLog:
+    """Follows Steam's content_log.txt, which records when updates run or stop:
+
+        [2025-12-25 20:42:21] AppID 228980 App update changed : Running Update,Downloading,
+    """
+    LINE = re.compile(rb"AppID (\d+) App update changed : ([^\r\n]*)")
+
+    def __init__(self, steam):
+        self.path = steam / "logs/content_log.txt"
+        self.inode = None
+        self.offset = 0
+        self.running = {}  # app ID -> bool
+
+    def refresh(self):
+        try:
+            with open(self.path, "rb") as log:
+                info = os.fstat(log.fileno())
+                if info.st_ino != self.inode or info.st_size < self.offset:
+                    self.inode, self.offset = info.st_ino, 0  # log was rotated
+                log.seek(self.offset)
+                for line in log:
+                    if not line.endswith(b"\n"):
+                        break  # still being written, read it next time
+                    self.offset += len(line)
+                    if match := self.LINE.search(line):
+                        self.running[match[1].decode()] = (
+                            b"Running Update" in match[2]
+                            and b"Stopping" not in match[2])
+        except OSError:
+            pass
+
+    def paused(self, appid):
+        """False if unknown; the `stale` timeout then decides."""
+        return not self.running.get(appid, True)
+
+
+def measure(folder):
+    """Return (bytes on disk, newest modification time) of a folder tree."""
+    size, newest = 0, 0.0
+    for root, _, files in os.walk(folder):
+        for name in files:
+            try:
+                info = os.lstat(os.path.join(root, name))
+            except OSError:
+                continue  # Steam moved or deleted it meanwhile
+            size += info.st_blocks * 512  # allocated, so sparse files count right
+            newest = max(newest, info.st_mtime)
+    return size, newest
+
+
+def current_download(stale, logs):
+    """Return (name, done, total, desktop file) of the active download, or None.
+
+    The active download is the one written to most recently. Downloads that
+    Steam's log says are stopped, and folders untouched for `stale` seconds, are
+    skipped.
+    """
+    best, newest = None, time.time() - stale
+    for steam, desktop in INSTALLS:
+        if not steam.is_dir():
+            continue
+        log = logs.setdefault(steam, UpdateLog(steam))
+        log.refresh()
+        for library in libraries(steam):
+            for folder in library.glob("steamapps/downloading/*/"):
+                if not folder.name.isdecimal() or log.paused(folder.name):
+                    continue
+                text = read(library / f"steamapps/appmanifest_{folder.name}.acf")
+                total = number(text, "BytesToStage") or number(text, "BytesToDownload")
+                if not total:
+                    continue
+                done, mtime = measure(folder)
+                if mtime > newest:
+                    newest = mtime
+                    best = (field(text, "name"), min(done, total), total, desktop)
+    return best
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--interval", type=int, default=2, metavar="SEC",
+                        help="seconds between checks (default: %(default)s)")
+    parser.add_argument("--stale", type=int, default=60, metavar="SEC",
+                        help="hide the bar if nothing was written to the "
+                             "download folder for this long (default: %(default)s)")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="print progress on every check")
+    args = parser.parse_args()
+
+    from gi.repository import Gio, GLib
+
+    # Plasma drops the progress bar when this connection closes, so the
+    # process has to stay alive, and needs no cleanup on exit.
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    logs = {}  # Steam directory -> UpdateLog
+    shown = None  # desktop file whose bar is currently visible
+
+    def send(desktop, progress, visible):
+        bus.emit_signal(
+            None, "/com/canonical/unity/launcherentry/1",
+            "com.canonical.Unity.LauncherEntry", "Update",
+            GLib.Variant("(sa{sv})", (f"application://{desktop}", {
+                "progress": GLib.Variant("d", progress),
+                "progress-visible": GLib.Variant("b", visible),
+            })))
+
+    def tick():
+        nonlocal shown
+        download = current_download(args.stale, logs)
+        desktop = download[3] if download else None
+        if shown and shown != desktop:
+            send(shown, 0.0, False)
+        shown = desktop
+        if download:
+            name, done, total, _ = download
+            # Sent even if unchanged, so the bar returns if plasmashell restarts.
+            send(desktop, done / total, True)
+            if args.verbose:
+                print(f"{name}: {done / total:.1%} "
+                      f"({done / 1e9:.2f} / {total / 1e9:.2f} GB)", flush=True)
+        elif args.verbose:
+            print("no active download", flush=True)
+        return True
+
+    tick()
+    GLib.timeout_add_seconds(args.interval, tick)
+    try:
+        GLib.MainLoop().run()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
